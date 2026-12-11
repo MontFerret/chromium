@@ -5,6 +5,7 @@ import argparse
 import base64
 from contextlib import contextmanager
 from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.request import urlopen
 
@@ -98,7 +100,77 @@ def prepare(work, args):
     (work / "compatibility").mkdir()
     for case in RENDER:
         shutil.copyfile(HERE.parent / case, work / case)
-    return cases + list(RENDER)
+    return cases + list(RENDER), versions[FERRET]
+
+
+@contextmanager
+def http_runtime(work, env, ferret_version):
+    """Expose the custom Ferret runtime through Lab's local HTTP adapter."""
+    runtime = work / "runtime"
+
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, status, body):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/info":
+                self.send_error(404)
+                return
+            self.respond(200, json.dumps({"version": {"ferret": ferret_version}}).encode())
+
+        def do_POST(self):
+            if self.path != "/":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers["Content-Length"])
+                if not 0 < length <= 4 * 1024 * 1024:
+                    raise ValueError("query request size is out of range")
+                request = json.loads(self.rfile.read(length))
+                if not isinstance(request["text"], str) or not isinstance(request["params"], dict):
+                    raise ValueError("expected query text and parameter map")
+                params = []
+                for key, value in request["params"].items():
+                    if not isinstance(key, str):
+                        raise ValueError("parameter names must be strings")
+                    params.append("--param=" + key + ":" + json.dumps(value))
+            except (KeyError, TypeError, ValueError) as exc:
+                self.send_error(400, str(exc))
+                return
+
+            try:
+                result = subprocess.run([runtime, *params], input=request["text"].encode(),
+                                        capture_output=True, env=env, timeout=118)
+            except subprocess.TimeoutExpired:
+                self.send_error(504, "runtime timed out")
+                return
+            except OSError as exc:
+                print(f"Ferret runtime could not start: {exc}", flush=True)
+                self.send_error(500, "runtime could not start")
+                return
+            if result.returncode:
+                message = result.stderr.decode(errors="replace").strip()
+                print(f"Ferret runtime failed: {message}", flush=True)
+                self.send_error(500, "runtime failed")
+                return
+            self.respond(200, result.stdout)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/"
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
 
 
 @contextmanager
@@ -106,6 +178,9 @@ def browser(image):
     command = ["docker", "create", "--platform", "linux/amd64", "-p", "127.0.0.1::9222"]
     if sys.platform.startswith("linux"):
         command += ["--add-host", "host.docker.internal:host-gateway"]
+    no_proxy = ",".join(filter(None, (os.environ.get("NO_PROXY") or os.environ.get("no_proxy"),
+                                     "host.docker.internal", "127.0.0.1", "localhost")))
+    command += ["-e", "NO_PROXY=" + no_proxy, "-e", "no_proxy=" + no_proxy]
     container = output(*command, image)
     try:
         yield container
@@ -156,14 +231,13 @@ def check_render(work, case, env):
         raise ValueError("PDF has no pages")
 
 
-def check_case(work, case, env):
-    runtime = work / "runtime"
+def check_case(work, case, env, runtime_url):
     if case in RENDER:
         check_render(work, case, env)
         return
 
     tests = work / "contrib/tests"
-    command = [work / "lab", "run", "--runtime=bin://" + str(runtime), "--reporter=simple",
+    command = [work / "lab", "run", "--runtime=" + runtime_url, "--reporter=simple",
                "--timeout=120", "--attempts=1", "--times=1", "--concurrency=1",
                "--serve-bind=0.0.0.0", "--serve-host=host.docker.internal",
                "--serve=" + str(tests / "data/pages/static"), "--serve=" + str(tests / "data/pages/dynamic"),
@@ -175,7 +249,7 @@ def check_case(work, case, env):
         raise ValueError(result.stdout.strip() or f"Lab exited with status {result.returncode}")
 
 
-def run_suite(work, image, expected, cases):
+def run_suite(work, image, expected, cases, ferret_version):
     failures = []
     with browser(image) as container:
         try:
@@ -190,14 +264,15 @@ def run_suite(work, image, expected, cases):
             print(f"FAIL {STARTUP}: {exc}", flush=True)
             return [STARTUP]
         print(f"PASS {STARTUP}", flush=True)
-        for case in cases:
-            try:
-                check_case(work, case, env)
-            except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
-                failures.append(case)
-                print(f"FAIL {case}: {exc}", flush=True)
-            else:
-                print(f"PASS {case}", flush=True)
+        with http_runtime(work, env, ferret_version) as runtime_url:
+            for case in cases:
+                try:
+                    check_case(work, case, env, runtime_url)
+                except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
+                    failures.append(case)
+                    print(f"FAIL {case}: {exc}", flush=True)
+                else:
+                    print(f"PASS {case}", flush=True)
     return failures
 
 
@@ -221,9 +296,9 @@ def main():
     candidate = image_info(args.image)
     with tempfile.TemporaryDirectory(prefix="chromium-compat-") as directory:
         work = Path(directory).resolve()
-        cases = prepare(work, args)
+        cases, ferret_version = prepare(work, args)
         print(f"Running {len(cases)} {args.mode} cases", flush=True)
-        failed = run_suite(work, candidate["Id"], expected, cases)
+        failed = run_suite(work, candidate["Id"], expected, cases, ferret_version)
         if not failed:
             print(f"All {len(cases)} cases passed.")
             return 0
@@ -232,7 +307,8 @@ def main():
         subprocess.run(["docker", "pull", "--platform", "linux/amd64", STABLE], check=True)
         baseline = image_info(STABLE)
         baseline_version = baseline["Config"]["Labels"]["dev.montferret.chrome.version"]
-        baseline_failed = run_suite(work, baseline["Id"], baseline_version, [f for f in failed if f != STARTUP])
+        baseline_failed = run_suite(work, baseline["Id"], baseline_version,
+                                    [f for f in failed if f != STARTUP], ferret_version)
         if STARTUP in baseline_failed and STARTUP not in failed:
             print("Comparison unavailable: stable failed browser startup.")
         else:
